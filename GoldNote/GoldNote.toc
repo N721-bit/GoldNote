@@ -1,0 +1,5 @@
+## Interface: 120000, 120001, 120005, 120007, 120100, 120105, 120107, 120200
+## Title: GoldNote - 골드 장부
+## Version: 0.3.0-alpha.1
+## SavedVariables: GoldNoteDB
+GoldNote.lua
