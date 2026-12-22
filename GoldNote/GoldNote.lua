@@ -35,33 +35,93 @@ end
 local function sync()
  if window and window:IsShown() then refresh() end
 end
-local function reconcile()
- local now=GetTime()
- for i=#hints,1,-1 do
-  if now-hints[i].at>10 then table.remove(hints,i) end
- end
- for i=#changes,1,-1 do
-  if now-changes[i].at>10 then table.remove(changes,i) end
- end
- for i=#changes,1,-1 do
-  local r=changes[i]
-  for j,h in ipairs(hints) do
-   if h.amount==r.amount and h.scope==r.scope then
-    for k,v in pairs(h) do r[k]=v end
-    table.remove(hints,j)
-    table.remove(changes,i)
-    break
-   end
+local session=setmetatable({}, {__mode="k"})
+local bank=false
+local function drop(scope)
+ for _,queue in ipairs({hints,changes}) do
+  for i=#queue,1,-1 do
+   if queue[i].scope==scope then table.remove(queue,i) end
   end
  end
+end
+
+-- Never manufacture money from a hook. Replace one observed delta only
+-- when its signed amount is conserved by the complete group.
+local function match(r)
+ local candidates,total,exact,smaller={},0,0,0
+ for j,h in ipairs(hints) do
+  if h.scope==r.scope and (h.amount>0)==(r.amount>0) then
+   candidates[#candidates+1]=j
+   total=total+h.amount
+   if h.amount==r.amount then exact=exact+1
+   elseif math.abs(h.amount)<math.abs(r.amount) then smaller=smaller+math.abs(h.amount) end
+  end
+ end
+ if #candidates==0 then return false end
+ local split=#candidates>1 and total==r.amount and r.amount>0
+  and (r.scope=="우편" or r.scope=="상점")
+ if not split and (exact~=1 or smaller>=math.abs(r.amount)) then
+  if exact>0 then
+   r.source=r.scope.." (중복 후보)"
+   for k=#candidates,1,-1 do
+    local j=candidates[k]
+    if math.abs(hints[j].amount)<=math.abs(r.amount) then table.remove(hints,j) end
+   end
+   return true
+  end
+  return false
+ end
+ local pos=#db
+ while pos>0 and db[pos]~=r do pos=pos-1 end
+ if pos==0 then return true end
+ local records={}
+ for k=#candidates,1,-1 do
+  local j=candidates[k]
+  if split or hints[j].amount==r.amount then
+   local h=table.remove(hints,j)
+   h.char,h.time,h.batch=r.char,r.time,split and #candidates or nil
+   session[h]=true
+   records[#records+1]=h
+  end
+ end
+ table.remove(db,pos)
+ for _,h in ipairs(records) do table.insert(db,pos,h) end
+ prune()
+ return true
+end
+local function reconcile()
+ local now=GetTime()
+ for _,queue in ipairs({hints,changes}) do
+  for i=#queue,1,-1 do
+   if now-queue[i].at>6 then table.remove(queue,i) end
+  end
+ end
+ for i=#changes,1,-1 do
+  if match(changes[i]) then table.remove(changes,i) end
+ end
  sync()
+end
+local queued=false
+local function schedule()
+ if not C_Timer or not C_Timer.After then reconcile() return end
+ if queued then return end
+ queued=true
+ C_Timer.After(0.18,function() queued=false reconcile() end)
 end
 local function hint(scope,amount,source,name,count,gross,fee,deposit,id,link)
  if not amount or amount==0 then return end
  hints[#hints+1]={scope=scope,amount=amount,source=source,name=name,count=positive(count) and count or nil,gross=gross,fee=fee,deposit=deposit,id=id,link=link,at=GetTime()}
- reconcile()
+ schedule()
 end
-local session=setmetatable({}, {__mode="k"})
+local function ownCharacter(name)
+ if not name or name=="" then return false end
+ if not name:find("-",1,true) then name=name.."-"..GetRealmName() end
+ local key=name:gsub("%s",""):lower()
+ for char in pairs(db.wallets) do
+  if char~=who and char:gsub("%s",""):lower()==key then return true end
+ end
+ return false
+end
 local selected
 local function balance()
  local current=GetMoney()
@@ -69,13 +129,13 @@ local function balance()
  local diff=current-(last or current)
  last=current snapshot()
  if diff==0 then return end
- local scope=ah and "경매장" or mail and "우편" or merchant and "상점" or trade and "거래" or "기타"
+ local scope=bank and "은행" or ah and "경매장" or mail and "우편" or merchant and "상점" or trade and "거래" or "기타"
  local r={time=time(),char=who,amount=diff,scope=scope,source=scope=="기타" and "미분류" or scope.." (추정)",at=GetTime()}
  session[r]=true
  db[#db+1]=r
  prune()
  changes[#changes+1]=r
- reconcile()
+ schedule()
 end
 local function scan()
  local t={}
@@ -96,7 +156,7 @@ local function take(i)
   local gross=m.fee and m.dep and m.cash+m.fee-m.dep or m.bid
   hint("우편",m.cash,"경매장 판매",m.name,m.qty,positive(gross) and gross or nil,m.fee,m.dep)
  else
-  hint("우편",m.cash,"우편 수령",m.sender)
+  hint("우편",m.cash,ownCharacter(m.sender) and "부캐 수령" or "우편 수령",m.sender)
  end
 end
 local stock={}
@@ -116,6 +176,27 @@ local function buybacks(update)
  stock=fresh
 end
 local function extra(A)
+ if C_Bank and Enum and Enum.BankType and Enum.BankType.Account then
+  local function bankHook(sign,label)
+   return function(kind,amount)
+    if kind==Enum.BankType.Account and positive(amount) then
+     hint(bank and "은행" or "기타",amount*sign,label,"전투부대 은행")
+    end
+   end
+  end
+  if C_Bank.DepositMoney then hooksecurefunc(C_Bank,"DepositMoney",bankHook(-1,"전투부대 입금")) end
+  if C_Bank.WithdrawMoney then hooksecurefunc(C_Bank,"WithdrawMoney",bankHook(1,"전투부대 출금")) end
+ end
+ if SendMail and GetSendMailMoney and GetSendMailPrice then
+  hooksecurefunc("SendMail",function(name)
+   if not mail then return end
+   local cash,postage=GetSendMailMoney(),GetSendMailPrice()
+   if positive(cash) and postage then
+    hint("우편",-cash-postage,ownCharacter(name) and "부캐 송금" or "우편 송금",name,nil,cash,postage)
+   end
+  end)
+ end
+
  if BuyMerchantItem then hooksecurefunc("BuyMerchantItem",function(i,n)
   if not merchant then return end
   local m=C_MerchantFrame.GetItemInfo(i)
@@ -165,7 +246,7 @@ local function hooks()
   end
  end) end
 end
-for _,e in ipairs({"PLAYER_LOGIN","PLAYER_MONEY","MAIL_SHOW","MAIL_CLOSED","MAIL_INBOX_UPDATE","AUCTION_HOUSE_SHOW","AUCTION_HOUSE_CLOSED","COMMODITY_PRICE_UPDATED","COMMODITY_PURCHASE_FAILED","MERCHANT_SHOW","MERCHANT_UPDATE","MERCHANT_CLOSED","TRADE_SHOW","TRADE_CLOSED","QUEST_TURNED_IN"}) do bus:RegisterEvent(e) end
+for _,e in ipairs({"PLAYER_LOGIN","BANKFRAME_OPENED","BANKFRAME_CLOSED","MAIL_FAILED","PLAYER_MONEY","MAIL_SHOW","MAIL_CLOSED","MAIL_INBOX_UPDATE","AUCTION_HOUSE_SHOW","AUCTION_HOUSE_CLOSED","COMMODITY_PRICE_UPDATED","COMMODITY_PURCHASE_FAILED","MERCHANT_SHOW","MERCHANT_UPDATE","MERCHANT_CLOSED","TRADE_SHOW","TRADE_CLOSED","QUEST_TURNED_IN"}) do bus:RegisterEvent(e) end
 bus:SetScript("OnEvent",function(_,e,a,b,c)
  if e=="PLAYER_LOGIN" then
   GoldNoteDB=GoldNoteDB or {}
@@ -180,17 +261,21 @@ bus:SetScript("OnEvent",function(_,e,a,b,c)
   hooks()
   setupMini()
  elseif e=="PLAYER_MONEY" then balance()
+ elseif e=="BANKFRAME_OPENED" then bank=true
+ elseif e=="BANKFRAME_CLOSED" then reconcile() drop("은행") bank=false
+ elseif e=="MAIL_FAILED" then
+  for i=#hints,1,-1 do if hints[i].scope=="우편" and hints[i].amount<0 then table.remove(hints,i) break end end
  elseif e=="MAIL_SHOW" then mail=true scan()
  elseif e=="MAIL_INBOX_UPDATE" and mail then scan()
- elseif e=="MAIL_CLOSED" then mail=false cache={}
+ elseif e=="MAIL_CLOSED" then reconcile() drop("우편") mail=false cache={}
  elseif e=="AUCTION_HOUSE_SHOW" then ah=true quote=nil
- elseif e=="AUCTION_HOUSE_CLOSED" then ah=false quote=nil
+ elseif e=="AUCTION_HOUSE_CLOSED" then reconcile() drop("경매장") ah=false quote=nil
  elseif e=="COMMODITY_PRICE_UPDATED" then quote=b
  elseif e=="COMMODITY_PURCHASE_FAILED" then quote=nil
   for i=#hints,1,-1 do if hints[i].source=="경매장 구매" then table.remove(hints,i) break end end
  elseif e=="MERCHANT_SHOW" then merchant=true buybacks(false)
  elseif e=="MERCHANT_UPDATE" and merchant then buybacks(true)
- elseif e=="MERCHANT_CLOSED" then merchant=false
+ elseif e=="MERCHANT_CLOSED" then reconcile() drop("상점") merchant=false
  elseif e=="TRADE_SHOW" then trade=true
  elseif e=="TRADE_CLOSED" then trade=false
  elseif e=="QUEST_TURNED_IN" and positive(c) then hint("기타",c,"퀘스트",C_QuestLog.GetTitleForQuestID(a)) end
@@ -241,6 +326,21 @@ local function bucket(t)
  if interval==2 then t=t-((tonumber(date("%w",t))+6)%7)*86400 end
  return date("%Y-%m-%d",t)
 end
+local function product(t)
+ if t.id then return "id:"..t.id end
+ return "name:"..(t.name or "품목 미상")
+end
+local function quality(id)
+ if not id or not C_TradeSkillUI then return end
+ if C_TradeSkillUI.GetItemReagentQualityInfo then
+  local info=C_TradeSkillUI.GetItemReagentQualityInfo(id)
+  if info and positive(info.qualityTier) then return info.qualityTier end
+ end
+ if C_TradeSkillUI.GetItemReagentQualityByItemInfo then
+  local tier=C_TradeSkillUI.GetItemReagentQualityByItemInfo(id)
+  if positive(tier) then return tier end
+ end
+end
 local function collect(q)
  local now=time()
  local dt=date("*t",now)
@@ -259,7 +359,7 @@ local function collect(q)
  end
  for i=#db,1,-1 do
   local t=db[i]
-  if (period~=6 or session[t]) and (not selected or t.name==selected) and t.time>=start and (all or t.char==who) and (source=="전체 출처" or source==t.source)
+  if (period~=6 or session[t]) and (not selected or product(t)==selected.code) and t.time>=start and (all or t.char==who) and (source=="전체 출처" or source==t.source)
     and (q=="" or (t.source.." "..(t.name or "").." "..t.char):lower():find(q,1,true)) then
    local v=t.amount
    local buy=t.source=="경매장 구매" or t.source=="NPC 구매"
@@ -270,10 +370,10 @@ local function collect(q)
      if (tab==1)==(v>0) then list[#list+1]=t end
     else
      local key=t.source
-     if tab==4 then key=bucket(t.time) elseif tab==5 then key=t.name or item(t.id) or "품목 미상" end
+     if tab==4 then key=bucket(t.time) elseif tab==5 then key=product(t) end
      local g=groups[key]
      if not g then
-      g={key=key,n=0,inc=0,out=0,buy=0,sell=0,total=0}
+      g={key=tab==5 and (t.name or item(t.id) or "품목 미상") or key,code=key,n=0,inc=0,out=0,buy=0,sell=0,total=0}
       groups[key]=g list[#list+1]=g
      end
      g.n=g.n+1
@@ -303,24 +403,21 @@ local function collect(q)
  end) end
  return list,inc,out,peak
 end
-local known={}
-local function remember(t)
- if t.id and t.name and t.name:sub(1,1)~="#" then
-  if known[t.name]==nil then known[t.name]=t.id
-  elseif known[t.name]~=t.id then known[t.name]=false end
- end
-end
 local function details(t)
- if t.id or t.link then return t.link or t.id end
- if t.name and t.source=="경매장 판매" then return known[t.name] or C_Item.GetItemInfoInstant(t.name) end
+ return t.link or t.id
 end
-local function decorated(name,id)
- if not id then return name or "-" end
+local function decorated(name,id,record)
+ if not id then
+  if record.source=="경매장 판매" or record.code then return "[?] "..(name or "-") end
+  return name or "-"
+ end
+ local tier=quality(record.id)
+ local mark=tier and ("["..tier.."품] ") or ""
  local cached,_,quality,_,_,_,_,_,_,icon=C_Item.GetItemInfo(id)
  local color=quality and ITEM_QUALITY_COLORS[quality]
  local prefix=color and color.hex or "|cffe2edf6"
  if prefix:sub(1,2)~="|c" then prefix="|c"..prefix end
- return "|T"..(icon or (type(id)=="number" and C_Item.GetItemIconByID(id)) or 134400)..":19:19|t "..prefix..(cached or name or "-").."|r"
+ return "|T"..(icon or (type(id)=="number" and C_Item.GetItemIconByID(id)) or 134400)..":19:19|t "..prefix..mark..(cached or name or "-").."|r"
 end
 local function tip(row)
  local t=row.data
@@ -330,11 +427,14 @@ local function tip(row)
   if type(row.ref)=="number" then GameTooltip:SetItemByID(row.ref)
   else GameTooltip:SetHyperlink(row.ref) end
  else GameTooltip:AddLine(t.name or t.key or t.char or t.source) end
+ if t.id then GameTooltip:AddLine("아이템 ID  "..t.id)
+ elseif t.source=="경매장 판매" or t.buy then GameTooltip:AddLine("아이템 ID 미확인 · 이름으로만 집계") end
  if t.amount then
   GameTooltip:AddLine(t.char.."  "..date("%Y-%m-%d %H:%M:%S",t.time),1,1,1)
   GameTooltip:AddLine(t.source.."   "..(t.count and comma(t.count).."개" or ""))
   if t.gross then GameTooltip:AddLine("거래액   "..money(t.gross)) end
-  if t.fee then GameTooltip:AddLine("수수료   "..money(t.fee)) end
+  if t.fee then GameTooltip:AddLine((t.amount<0 and "우편료   " or "수수료   ")..money(t.fee)) end
+  if t.batch then GameTooltip:AddLine("일괄 처리 "..t.batch.."건 · 합계 대조") end
   if t.deposit then GameTooltip:AddLine("반환 보증금   "..money(t.deposit)) end
   GameTooltip:AddLine("잔액 변동   "..paint(t.amount))
  elseif t.buy then
@@ -454,7 +554,7 @@ local function build()
   r:SetScript("OnMouseUp",function(self,key)
    if tab~=5 or not self.data then return end
    local t=self.data
-   selected=t.key
+   selected=t
    tab=key=="RightButton" and 1 or 2
    GameTooltip:Hide()
    reset()
@@ -531,7 +631,7 @@ local function build()
    for _,h in ipairs(headers) do h:Hide() end
    for _,r in ipairs(rows) do r:Hide() end
    prev:Hide() nxt:Hide()
-   sum:SetText("v0.3.0-alpha.1    /    표시 설정은 즉시 적용됩니다.")
+   sum:SetText("v0.4.0-alpha.1    /    표시 설정은 즉시 적용됩니다.")
    scale.txt:SetText("창 크기    "..cfg.scale.."%")
    font.txt:SetText("글자 크기    "..cfg.font)
    map.txt:SetText("미니맵 버튼    "..(cfg.hidden and "숨김" or "표시"))
@@ -542,10 +642,8 @@ local function build()
    foot:SetText("버튼을 클릭하면 다음 설정값으로 바뀝니다.")
    return
   end
-  known={}
   for _,t in ipairs(db) do
    if t.id and (not t.name or t.name:sub(1,1)=="#") then t.name=item(t.id) end
-   remember(t)
   end
   local list,inc,out,peak=collect(search:GetText():lower())
   if tab==6 then sum:SetText("조회한 캐릭터 합계    "..paint(inc))
@@ -565,8 +663,8 @@ local function build()
   local pages=math.max(1,math.ceil(#list/12))
   page=math.max(1,math.min(page,pages))
   prev:SetShown(page>1) nxt:SetShown(page<pages)
-  local msg=tab==4 and "초록 획득 · 빨강 소모    /    거래가 있는 기간만 표시" or tab==5 and "같은 이름 합산 · 좌클릭 소모 / 우클릭 획득" or tab==6 and "접속한 캐릭터의 마지막 잔액 · 전투부대 은행 제외" or "출처 우클릭으로 필터 초기화 · 휠로 페이지 이동"
-  if selected then msg="품목  "..selected end
+  local msg=tab==4 and "초록 획득 · 빨강 소모    /    거래가 있는 기간만 표시" or tab==5 and "아이템 ID별 합산 · 좌클릭 소모 / 우클릭 획득" or tab==6 and "접속한 캐릭터의 마지막 잔액 · 전투부대 은행 제외" or "출처 우클릭으로 필터 초기화 · 휠로 페이지 이동"
+  if selected then msg="품목  "..selected.key end
   foot:SetText((#list==0 and "해당 내역 없음" or comma(#list).."건").."    |    "..page.." / "..pages.."    |    "..msg)
   for i,r in ipairs(rows) do
    local t=list[(page-1)*12+i]
@@ -577,7 +675,7 @@ local function build()
     local cells
     if tab<=2 then
      r.ref=details(t)
-     cells={date("%m/%d %H:%M",t.time),t.source,decorated(t.name,r.ref),t.count and comma(t.count) or "-",money(t.gross and t.count and t.gross/t.count),paint(math.abs(t.amount),tab==1 and green or red)}
+     cells={date("%m/%d %H:%M",t.time),t.source,decorated(t.name,r.ref,t),t.count and comma(t.count) or "-",money(t.gross and t.count and t.gross/t.count),paint(math.abs(t.amount),tab==1 and green or red)}
     elseif tab<=4 then
      cells={t.key,tab==3 and comma(t.n) or "",paint(t.inc),paint(t.out,red),paint(t.inc-t.out)}
      if tab==4 then
@@ -586,8 +684,8 @@ local function build()
       end
      end
     elseif tab==5 then
-     r.ref=t.link or t.id or known[t.key] or C_Item.GetItemInfoInstant(t.key)
-     cells={decorated(t.key,r.ref),t.noBuy and "?" or comma(t.buy),money(not t.noBuy and t.buy>0 and t.out/t.buy),t.noSell and "?" or comma(t.sell),money(not t.noSell and not t.noGross and t.sell>0 and t.total/t.sell),paint(t.inc)}
+     r.ref=t.link or t.id
+     cells={decorated(t.key,r.ref,t),t.noBuy and "?" or comma(t.buy),money(not t.noBuy and t.buy>0 and t.out/t.buy),t.noSell and "?" or comma(t.sell),money(not t.noSell and not t.noGross and t.sell>0 and t.total/t.sell),paint(t.inc)}
     else cells={t.char,paint(t.cash),date("%Y-%m-%d %H:%M",t.time)} end
     for j,s in ipairs(r.cells) do
      s:SetShown(j<=#titles)
