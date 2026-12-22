@@ -44,6 +44,11 @@ GetBuybackItemInfo=function()return "빵",nil,25,5 end
 GetBuybackItemLink=GetMerchantItemLink
 GoldNoteDB={{amount=-25000000,time=time()-8640000,char="본캐-서버",source="경매장 구매",name="장비",count=1,gross=25000000,id=3}}
 bus=nil
+Enum={BankType={Account=2}}
+C_Bank={DepositMoney=true,WithdrawMoney=true}
+SendMail=true
+GetSendMailMoney=function() return 500 end
+GetSendMailPrice=function() return 30 end
 dofile("GoldNote/GoldNote.lua")
 local e=function(...) bus:OnEvent(...) end
 e("PLAYER_LOGIN")
@@ -105,4 +110,90 @@ for _,name in ipairs({"획득","소모","출처 통계","그래프","일별","�
 assert(#d==6)
 click("삭제 확정")
 assert(#d==5)
+-- Simulate the client timer, including hooks arriving after PLAYER_MONEY.
+local pending
+C_Timer={After=function(_,fn) assert(not pending) pending=fn end}
+local function flush()
+ local fn=pending
+ pending=nil
+ if fn then fn() end
+end
+local function delta(v)
+ cash=cash+v
+ e("PLAYER_MONEY")
+end
+local startCash,first=cash,#d+1
+e("AUCTION_HOUSE_CLOSED")
+e("BANKFRAME_OPENED")
+hooks.DepositMoney(2,600)
+delta(-600)
+flush()
+assert(d[#d].source=="전투부대 입금")
+delta(300)
+hooks.WithdrawMoney(2,300)
+flush()
+assert(d[#d].source=="전투부대 출금")
+e("BANKFRAME_CLOSED")
+d.wallets["부캐-서버"]={cash=0,time=time()}
+local amounts={100,200}
+GetInboxNumItems=function() return #amounts end
+GetInboxHeaderInfo=function(i) return nil,nil,"부캐","우편",amounts[i] end
+GetInboxInvoiceInfo=function(i) return "seller","합금"..i,nil,0,0,0,5,nil,nil,nil,i end
+e("MAIL_SHOW")
+hooks.TakeInboxMoney(1)
+hooks.TakeInboxMoney(2)
+delta(300)
+flush()
+assert(d[#d-1].amount==100 and d[#d].gross==205 and d[#d].batch==2)
+assert(d[#d].source=="경매장 판매" and d[#d].count==2)
+amounts={125,125}
+e("MAIL_INBOX_UPDATE")
+hooks.TakeInboxMoney(1)
+hooks.TakeInboxMoney(2)
+delta(125)
+flush()
+assert(d[#d].source=="우편 (중복 후보)" and not d[#d].name)
+e("MAIL_CLOSED")
+amounts={500}
+GetInboxInvoiceInfo=function() end
+e("MAIL_SHOW")
+hooks.TakeInboxMoney(1)
+delta(500)
+flush()
+assert(d[#d].source=="부캐 수령")
+hooks.SendMail("부캐")
+delta(-530)
+flush()
+assert(d[#d].source=="부캐 송금" and d[#d].fee==30)
+e("MAIL_CLOSED")
+count=0
+e("MERCHANT_SHOW")
+count=2
+GetBuybackItemInfo=function(i)return "잡동사니"..i,nil,i*41,i end
+GetBuybackItemLink=function(i)return "item:"..(100+i) end
+delta(123)
+e("MERCHANT_UPDATE")
+flush()
+assert(d[#d].batch==2 and d[#d-1].amount+d[#d].amount==123)
+e("MERCHANT_CLOSED")
+e("AUCTION_HOUSE_SHOW")
+C_TradeSkillUI={GetItemReagentQualityInfo=function(id) return {qualityTier=id==20 and 1 or 2} end}
+for i=20,21 do
+ e("COMMODITY_PRICE_UPDATED",i,i)
+ hooks.ConfirmCommoditiesPurchase(i,1)
+ delta(-i)
+ flush()
+end
+click("품목 통계")
+local distinct=0
+for _,r in ipairs(rows) do
+ if rawget(r,"data") and (r.data.id==20 or r.data.id==21) then
+  distinct=distinct+1
+  assert(r.data.buy==1)
+ end
+end
+assert(distinct==2)
+local net=0
+for i=first,#d do net=net+d[i].amount end
+assert(net==cash-startCash)
 print("OK")
